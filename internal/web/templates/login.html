@@ -3,28 +3,26 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Login - Smail</title>
+    <title>Sign in - Smail</title>
     <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
     <div class="auth-wrapper">
         <div class="auth-card">
             <h2>Sign in to Smail</h2>
-            {{if .Error}}
-                <div class="alert-error">{{.Error}}</div>
-            {{end}}
+            {{if .Error}}<div class="alert-error">{{.Error}}</div>{{end}}
             <form method="POST" action="/login">
                 <div class="form-group">
-                    <input type="text" name="username" class="form-control" placeholder="Username" required autofocus>
+                    <input type="text" name="username" value="{{.Username}}" class="form-control" placeholder="Username or you@{{.Domain}}" autocomplete="username" required autofocus>
                 </div>
                 <div class="form-group">
-                    <input type="password" name="password" class="form-control" placeholder="Password" required>
+                    <input type="password" name="password" class="form-control" placeholder="Password" autocomplete="current-password" required>
                 </div>
-                <button type="submit" class="btn btn-primary">Sign In</button>
+                <button type="submit" class="btn btn-primary">Sign in</button>
             </form>
-            <div class="auth-switch">
-                Don't have an account? <a href="/register">Create one</a>
-            </div>
+            {{if .RegistrationEnabled}}
+            <div class="auth-switch">Don't have an account? <a href="/register">Create one</a></div>
+            {{end}}
         </div>
     </div>
 </body>

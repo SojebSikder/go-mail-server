@@ -3,28 +3,28 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Register - Smail</title>
+    <title>Create account - Smail</title>
     <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
     <div class="auth-wrapper">
         <div class="auth-card">
-            <h2>Create Smail Account</h2>
-            {{if .Error}}
-                <div class="alert-error">{{.Error}}</div>
-            {{end}}
+            <h2>Create your Smail account</h2>
+            {{if .Error}}<div class="alert-error">{{.Error}}</div>{{end}}
             <form method="POST" action="/register">
-                <div class="form-group">
-                    <input type="text" name="username" class="form-control" placeholder="Username (email prefix)" required autofocus>
+                <div class="form-group input-suffix">
+                    <input type="text" name="username" value="{{.Username}}" class="form-control" placeholder="username" autocomplete="username" pattern="[a-zA-Z0-9._+\-]+" required autofocus>
+                    <span>@{{.Domain}}</span>
                 </div>
                 <div class="form-group">
-                    <input type="password" name="password" class="form-control" placeholder="Password" required>
+                    <input type="password" name="password" class="form-control" placeholder="Password (at least 10 characters)" autocomplete="new-password" minlength="10" required>
                 </div>
-                <button type="submit" class="btn btn-primary">Register</button>
+                <div class="form-group">
+                    <input type="password" name="password2" class="form-control" placeholder="Confirm password" autocomplete="new-password" minlength="10" required>
+                </div>
+                <button type="submit" class="btn btn-primary">Create account</button>
             </form>
-            <div class="auth-switch">
-                Already have an account? <a href="/login">Sign in</a>
-            </div>
+            <div class="auth-switch">Already have an account? <a href="/login">Sign in</a></div>
         </div>
     </div>
 </body>

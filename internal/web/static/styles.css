@@ -331,6 +331,44 @@ body {
   margin-bottom: 24px;
 }
 
+/* --- Webmail additions --- */
+.btn-secondary { background: #f1f5f9; color: var(--text-primary); border: 1px solid var(--border); }
+.btn-secondary:hover { background: #e2e8f0; }
+.compose-btn { display: block; text-align: center; margin-bottom: 20px; text-decoration: none; width: 100%; }
+.badge { margin-left: auto; background: var(--primary); color: #fff; border-radius: 999px; padding: 0 8px; font-size: 12px; }
+.logout-form { margin-top: 20px; }
+.logout-form button { background: none; border: none; width: 100%; cursor: pointer; font: inherit; text-align: left; }
+.search-bar { margin-bottom: 20px; }
+.alert-ok { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; padding: 10px 14px; border-radius: var(--radius); margin-bottom: 16px; font-size: 14px; }
+.email-item.unread .sender, .email-item.unread strong { font-weight: 700; color: var(--text-primary); }
+.email-item:not(.unread) .sender { font-weight: 500; color: var(--text-secondary); }
+.email-item:not(.unread) strong { font-weight: 500; }
+.snippet { color: var(--text-muted); }
+.pager { display: flex; justify-content: space-between; margin-top: 16px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+.toolbar form { display: inline; }
+.message-subject { font-size: 1.5rem; font-weight: 600; margin-bottom: 12px; }
+.message-meta div { margin-bottom: 4px; }
+.auth-results pre { white-space: pre-wrap; font-size: 12px; color: var(--text-secondary); margin-top: 6px; }
+.muted, .muted-link { color: var(--text-muted); font-size: 13px; }
+.notice { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; padding: 8px 12px; border-radius: var(--radius); font-size: 13px; margin-bottom: 16px; }
+.html-body { overflow-x: auto; line-height: 1.6; word-break: break-word; }
+.html-body img { max-width: 100%; height: auto; }
+.plain-text { white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 15px; line-height: 1.6; }
+.attachments { border-top: 1px solid var(--border); margin-top: 24px; padding-top: 16px; font-size: 14px; }
+.attachments ul { list-style: none; margin-top: 8px; }
+.attachments li { margin-bottom: 4px; }
+.form-card { padding: 24px; margin-bottom: 24px; }
+.form-card label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 6px; }
+.form-card textarea { font-family: inherit; resize: vertical; }
+.actions { display: flex; gap: 10px; align-items: center; }
+.section-title { font-size: 1.1rem; font-weight: 600; margin-bottom: 16px; }
+.settings-note { margin-top: 12px; }
+.setup-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.setup-table th { text-align: left; width: 120px; padding: 6px 0; color: var(--text-secondary); }
+.input-suffix { display: flex; align-items: center; gap: 8px; }
+.input-suffix span { color: var(--text-secondary); white-space: nowrap; }
+
 /* --- Mobile Responsiveness --- */
 @media (max-width: 768px) {
   .app-container {

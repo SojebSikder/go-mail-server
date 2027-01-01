@@ -1,0 +1,46 @@
+{{template "top" .}}
+<div class="toolbar">
+    <a href="/mail?folder={{.Folder}}" class="btn btn-link">← Back</a>
+    <a href="/compose?reply={{.Msg.ID}}" class="btn btn-secondary">Reply</a>
+    <a href="/compose?reply={{.Msg.ID}}&all=1" class="btn btn-secondary">Reply all</a>
+    <a href="/compose?forward={{.Msg.ID}}" class="btn btn-secondary">Forward</a>
+    <form method="POST" action="/mail/{{.Msg.ID}}/flag"><input type="hidden" name="flag" value="flagged"><button class="btn btn-secondary" type="submit">{{if .Starred}}★ Unstar{{else}}☆ Star{{end}}</button></form>
+    <form method="POST" action="/mail/{{.Msg.ID}}/flag"><input type="hidden" name="flag" value="seen"><button class="btn btn-secondary" type="submit">Mark unread</button></form>
+    {{if eq .Folder "Junk"}}
+    <form method="POST" action="/mail/{{.Msg.ID}}/move"><input type="hidden" name="folder" value="INBOX"><button class="btn btn-secondary" type="submit">Not spam</button></form>
+    {{else}}
+    <form method="POST" action="/mail/{{.Msg.ID}}/move"><input type="hidden" name="folder" value="Junk"><button class="btn btn-secondary" type="submit">Report spam</button></form>
+    {{end}}
+    <form method="POST" action="/mail/{{.Msg.ID}}/delete"><button class="btn btn-danger" type="submit">{{if or (eq .Folder "Trash") (eq .Folder "Junk")}}Delete forever{{else}}Delete{{end}}</button></form>
+</div>
+
+<div class="card message-card">
+    <h1 class="message-subject">{{.Parsed.Subject}}</h1>
+    <div class="message-meta">
+        <div><strong>From:</strong> {{.Parsed.From}}</div>
+        <div><strong>To:</strong> {{.Parsed.To}}</div>
+        {{if .Parsed.Cc}}<div><strong>Cc:</strong> {{.Parsed.Cc}}</div>{{end}}
+        <div><strong>Date:</strong> {{.Date}}</div>
+        {{if .AuthResults}}<details class="auth-results"><summary>Security details</summary><pre>{{.AuthResults}}</pre></details>{{end}}
+        <div><a href="/mail/{{.Msg.ID}}/raw" class="muted-link">Show original</a></div>
+    </div>
+
+    {{if .HTML}}
+        {{if not .ShowImages}}<div class="notice">Remote images are hidden to protect your privacy. <a href="/mail/{{.Msg.ID}}?images=1">Show images</a></div>{{end}}
+        <div class="html-body">{{.HTML}}</div>
+    {{else}}
+        <pre class="plain-text">{{.Parsed.TextBody}}</pre>
+    {{end}}
+
+    {{if .Parsed.Attachments}}
+    <div class="attachments">
+        <strong>Attachments</strong>
+        <ul>
+        {{range .Parsed.Attachments}}
+            <li><a href="/mail/{{$.Msg.ID}}/part/{{.Index}}">{{.Filename}}</a> <span class="muted">({{.ContentType}}, {{humanSize .Size}})</span></li>
+        {{end}}
+        </ul>
+    </div>
+    {{end}}
+</div>
+{{template "bottom" .}}

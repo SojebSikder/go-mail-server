@@ -1,0 +1,43 @@
+{{define "top"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <title>{{if .Title}}{{.Title}} - {{end}}Smail</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div class="app-container">
+    <aside class="sidebar">
+        <div>
+            <div class="sidebar-header"><h3>Smail</h3></div>
+            <div class="user-badge">Signed in as <strong>{{.User}}</strong></div>
+            <a href="/compose" class="btn btn-primary compose-btn">✏️ Compose</a>
+            <nav class="nav-menu">
+                {{range .Folders}}
+                <a href="/mail?folder={{.Name}}" class="nav-item{{if .Active}} active{{end}}">
+                    <span>{{.Label}}</span>{{if .Unseen}}<span class="badge">{{.Unseen}}</span>{{end}}
+                </a>
+                {{end}}
+                <a href="/settings" class="nav-item">Settings</a>
+            </nav>
+        </div>
+        <form method="POST" action="/logout" class="logout-form">
+            <button type="submit" class="nav-item logout">Log out</button>
+        </form>
+    </aside>
+    <main class="main-content">
+        <form method="GET" action="/mail" class="search-bar">
+            <input type="search" name="q" value="{{.Query}}" class="form-control" placeholder="Search mail" aria-label="Search mail">
+        </form>
+        {{if .Flash}}<div class="alert-ok">{{.Flash}}</div>{{end}}
+        {{if .Error}}<div class="alert-error">{{.Error}}</div>{{end}}
+{{end}}
+
+{{define "bottom"}}
+    </main>
+</div>
+</body>
+</html>
+{{end}}

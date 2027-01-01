@@ -7,3 +7,7 @@ build/
 docker-compose.yml
 Dockerfile
 .dockerignore
+.env
+.env.*
+!.env.example
+*.pem

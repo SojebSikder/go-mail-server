@@ -3,17 +3,27 @@ services:
     image: ghcr.io/sojebsikder/smail:latest
     container_name: smail
     ports:
-      - "8080:8080"
-      - "25:25"
-      - "143:143"
-      - "587:587"
+      - "25:25"     # inbound mail from other servers
+      - "587:587"   # submission (STARTTLS)
+      - "465:465"   # submission (implicit TLS)
+      - "143:143"   # IMAP (STARTTLS)
+      - "993:993"   # IMAP (implicit TLS)
+      # keep the webmail on localhost and put an HTTPS reverse proxy in front
+      - "127.0.0.1:8080:8080"
+    # settings come from .env (copy .env.example); the paths below are
+    # container paths and override whatever .env says for them
+    env_file: .env
     environment:
-      - ALLOWED_SENDER_DOMAIN=jabokivabe.com
+      - DB_PATH=/mail_data/emails.db
+      - TLS_CERT_FILE=/certs/fullchain.pem
+      - TLS_KEY_FILE=/certs/privkey.pem
+      - DKIM_KEY_FILE=/mail_data/dkim.pem
     volumes:
       - mail_data:/mail_data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      # certificate files must be readable by uid 65532 (see docs/DEPLOYMENT.md)
+      - ./certs:/certs:ro
     restart: unless-stopped
+    stop_grace_period: 30s
 
 volumes:
   mail_data:

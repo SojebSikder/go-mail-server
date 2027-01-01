@@ -1,0 +1,18 @@
+{{template "top" .}}
+<h1 class="page-title">{{if .Query}}Search results for “{{.Query}}”{{else}}{{.FolderLabel}}{{end}}</h1>
+<div class="card">
+    {{range .Messages}}
+    <a href="/mail/{{.ID}}" class="email-item{{if not (hasFlag .Flags "\\Seen")}} unread{{end}}">
+        <span class="sender">{{if hasFlag .Flags "\\Flagged"}}★ {{end}}{{.Sender}}</span>
+        <span class="body-preview"><strong>{{.Subject}}</strong> <span class="snippet">— {{.Snippet}}</span></span>
+        <span class="time">{{shortDate .InternalDate}}</span>
+    </a>
+    {{else}}
+    <div class="empty-state"><p>{{if .Query}}No messages matched your search.{{else}}No messages here.{{end}}</p></div>
+    {{end}}
+</div>
+<div class="pager">
+    {{if .PrevPage}}<a class="btn btn-link" href="/mail?folder={{.Folder}}&page={{.PrevPage}}">← Newer</a>{{end}}
+    {{if .NextPage}}<a class="btn btn-link" href="/mail?folder={{.Folder}}&page={{.NextPage}}">Older →</a>{{end}}
+</div>
+{{template "bottom" .}}
