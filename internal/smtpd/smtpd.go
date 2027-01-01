@@ -109,7 +109,24 @@ var (
 	errTooManyAuth    = &smtp.SMTPError{Code: 454, EnhancedCode: smtp.EnhancedCode{4, 7, 0}, Message: "Too many failed authentication attempts, try later"}
 	errTempFailure    = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "Temporary local error, try again later"}
 	errDMARCReject    = &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Message rejected due to DMARC policy of the sender domain"}
+	errMailboxFull    = &smtp.SMTPError{Code: 452, EnhancedCode: smtp.EnhancedCode{4, 2, 2}, Message: "Mailbox full"}
+	errNotVerified    = &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Sender domain is not verified yet"}
+	errSuspended      = &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Account suspended"}
+	errSendLimit      = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 7, 0}, Message: "Hourly sending limit reached, try again later"}
 )
+
+// submitError maps a refusal to send to an SMTP reply.
+func submitError(err error) *smtp.SMTPError {
+	switch {
+	case errors.Is(err, store.ErrNotVerified):
+		return errNotVerified
+	case errors.Is(err, store.ErrSuspended):
+		return errSuspended
+	case errors.Is(err, mta.ErrSendLimit):
+		return errSendLimit
+	}
+	return nil
+}
 
 func (s *session) AuthMechanisms() []string {
 	if s.mode != Submission {
@@ -144,7 +161,7 @@ func (s *session) authenticate(username, password string) error {
 	if err != nil {
 		s.svc.authFailures.Fail(s.ip)
 		s.svc.Log.Warn("SMTP auth failed", "ip", s.ip, "user", username)
-		if errors.Is(err, store.ErrAuthFailed) {
+		if errors.Is(err, store.ErrAuthFailed) || errors.Is(err, store.ErrSuspended) {
 			return smtp.ErrAuthFailed
 		}
 		return errTempFailure
@@ -163,6 +180,12 @@ func (s *session) Mail(from string, _ *smtp.MailOptions) error {
 		if from != s.user.Address {
 			return errSenderMismatch
 		}
+		if err := s.svc.Store.SenderAllowed(s.user); err != nil {
+			if se := submitError(err); se != nil {
+				return se
+			}
+			return errTempFailure
+		}
 	} else if from != "" && !validAddress(from) {
 		return errBadAddress
 	}
@@ -178,12 +201,16 @@ func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
 	if !validAddress(to) {
 		return errBadAddress
 	}
-	if s.svc.Cfg.IsLocalAddress(to) {
-		if _, err := s.svc.Store.GetUserByAddress(s.svc.Cfg.ResolveAlias(to)); err != nil {
+	if target := s.svc.Cfg.ResolveAlias(to); s.svc.Store.IsLocalAddress(target) {
+		u, err := s.svc.Store.ResolveRecipient(target)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return errNoMailbox
 			}
 			return errTempFailure
+		}
+		if s.mode == Inbound && s.svc.Store.OverQuota(u) {
+			return errMailboxFull
 		}
 	} else if s.mode == Inbound {
 		return errRelayDenied
@@ -220,6 +247,9 @@ func (s *session) submit(raw []byte) error {
 		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "From header must be " + s.user.Address}
 	}
 	if err := s.svc.MTA.Submit(s.user, s.rcpts, raw); err != nil {
+		if se := submitError(err); se != nil {
+			return se
+		}
 		s.svc.Log.Error("submission failed", "user", s.user.Address, "err", err)
 		return errTempFailure
 	}
@@ -240,10 +270,15 @@ func (s *session) deliverInbound(raw []byte) error {
 			folder = "Junk"
 		}
 	}
+	delivered := map[uint]bool{} // an alias and its target get one copy
 	for _, rcpt := range s.rcpts {
-		u, err := s.svc.Store.GetUserByAddress(s.svc.Cfg.ResolveAlias(rcpt))
+		u, err := s.svc.Store.ResolveRecipient(s.svc.Cfg.ResolveAlias(rcpt))
+		if err == nil && delivered[u.ID] {
+			continue
+		}
 		if err == nil {
-			err = s.svc.Store.AppendToFolder(u.ID, folder, raw, nil)
+			err = s.svc.Store.DeliverInbound(u.ID, folder, raw)
+			delivered[u.ID] = true
 		}
 		if err != nil {
 			s.svc.Log.Error("local delivery failed", "rcpt", rcpt, "err", err)

@@ -1,0 +1,26 @@
+{{template "top" .}}
+{{template "adminnav" .}}
+<h1 class="page-title">Domains</h1>
+<div class="card">
+    <table class="data-table">
+        <tr><th>Domain</th><th>Status</th><th>Accounts</th><th></th></tr>
+        {{range .Domains}}
+        <tr>
+            <td><a href="/admin/domains/{{.ID}}">{{.Name}}</a></td>
+            <td>{{if .Verified}}<span class="pill pill-ok">Verified</span>{{else}}<span class="pill pill-warn">Pending verification</span>{{end}}</td>
+            <td>{{.Users}}</td>
+            <td class="row-actions"><a href="/admin/domains/{{.ID}}" class="btn btn-link">Manage</a></td>
+        </tr>
+        {{end}}
+    </table>
+</div>
+
+<div class="card form-card">
+    <h2 class="section-title">Add a domain</h2>
+    <form method="POST" action="/admin/domains" class="inline-form">
+        <input type="text" name="domain" value="{{.NewDomain}}" class="form-control" placeholder="yourcompany.com" aria-label="Domain name" required>
+        <button type="submit" class="btn btn-primary">Add domain</button>
+    </form>
+    {{with .Org}}{{if .MaxDomains}}<p class="muted settings-note">Your plan allows {{.MaxDomains}} domains.</p>{{end}}{{end}}
+</div>
+{{template "bottom" .}}

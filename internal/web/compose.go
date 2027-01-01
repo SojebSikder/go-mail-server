@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"sojebsikder/go-smtp-server/internal/mailmsg"
+	"sojebsikder/go-smtp-server/internal/mta"
+	"sojebsikder/go-smtp-server/internal/store"
 )
 
 type composeForm struct {
@@ -77,8 +79,8 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	rcpts := make([]string, 0, len(all))
 	for _, a := range all {
 		addr := strings.ToLower(a.Address)
-		if s.cfg.IsLocalAddress(addr) {
-			if _, err := s.store.GetUserByAddress(s.cfg.ResolveAlias(addr)); err != nil {
+		if target := s.cfg.ResolveAlias(addr); s.store.IsLocalAddress(target) {
+			if _, err := s.store.ResolveRecipient(target); err != nil {
 				fail("No such user: " + addr)
 				return
 			}
@@ -120,8 +122,17 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.mta.Submit(u, rcpts, raw); err != nil {
-		s.log.Error("web submit failed", "user", u.Address, "err", err)
-		fail("The message could not be sent. Please try again.")
+		switch {
+		case errors.Is(err, store.ErrNotVerified):
+			fail("Your domain is not verified yet, so it cannot send mail. Ask your administrator to verify it.")
+		case errors.Is(err, store.ErrSuspended):
+			fail("Your organization is suspended.")
+		case errors.Is(err, mta.ErrSendLimit):
+			fail(fmt.Sprintf("You reached the limit of %d external recipients per hour. Try again later.", s.cfg.SendLimitPerHour))
+		default:
+			s.log.Error("web submit failed", "user", u.Address, "err", err)
+			fail("The message could not be sent. Please try again.")
+		}
 		return
 	}
 	s.log.Info("message sent from web", "user", u.Address, "rcpts", len(rcpts), "size", len(raw))

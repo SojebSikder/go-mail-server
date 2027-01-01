@@ -2,9 +2,11 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -17,11 +19,13 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"sojebsikder/go-smtp-server/internal/config"
+	"sojebsikder/go-smtp-server/internal/dnscheck"
 	"sojebsikder/go-smtp-server/internal/mta"
 	"sojebsikder/go-smtp-server/internal/store"
 )
 
 type webEnv struct {
+	app   *Server
 	srv   *httptest.Server
 	st    *store.Store
 	cfg   *config.Config
@@ -43,9 +47,14 @@ func setup(t *testing.T, registration bool) *webEnv {
 	bob, _ := st.CreateUser("bob", "bobpassword1", false)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	agent, _ := mta.New(cfg, st, log)
-	srv := httptest.NewServer(New(cfg, st, agent, log).Handler())
+	app := New(cfg, st, agent, log)
+	app.DNS = &dnscheck.Resolver{
+		LookupTXT: func(context.Context, string) ([]string, error) { return nil, &net.DNSError{IsNotFound: true} },
+		LookupMX:  func(context.Context, string) ([]*net.MX, error) { return nil, &net.DNSError{IsNotFound: true} },
+	}
+	srv := httptest.NewServer(app.Handler())
 	t.Cleanup(srv.Close)
-	return &webEnv{srv: srv, st: st, cfg: cfg, alice: alice, bob: bob}
+	return &webEnv{app: app, srv: srv, st: st, cfg: cfg, alice: alice, bob: bob}
 }
 
 func (e *webEnv) client(t *testing.T) *http.Client {

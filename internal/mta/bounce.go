@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"sojebsikder/go-smtp-server/internal/mailmsg"
+	"sojebsikder/go-smtp-server/internal/store"
 )
 
 const maxBouncedHeaderBytes = 64 << 10
@@ -18,11 +19,11 @@ var enhancedCodeRe = regexp.MustCompile(`\b[245]\.(\d{1,3})\.(\d{1,3})\b`)
 // bounce delivers an RFC 3464 delivery status notification to a local sender.
 // Bounces are never generated for the null sender (avoids mail loops).
 func (a *Agent) bounce(sender, rcpt string, original []byte, cause error) {
-	if sender == "" || !a.cfg.IsLocalAddress(sender) {
+	if sender == "" || !a.store.IsLocalAddress(sender) {
 		a.log.Warn("not bouncing to non-local or null sender", "sender", sender, "rcpt", rcpt)
 		return
 	}
-	msg := BuildDSN(a.cfg.Domain, a.cfg.Hostname, sender, rcpt, original, cause, a.Now())
+	msg := BuildDSN(store.DomainOf(sender), a.cfg.Hostname, sender, rcpt, original, cause, a.Now())
 	if err := a.store.DeliverLocal(sender, msg); err != nil {
 		a.log.Error("bounce delivery failed", "sender", sender, "err", err)
 	}

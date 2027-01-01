@@ -11,6 +11,8 @@ Throughout this guide:
 | `203.0.113.10`    | Public IPv4 address of that machine                            |
 | `2001:db8::10`    | Public IPv6 address of that machine (optional)                 |
 
+> **Hosting several domains?** The server-level records (A/AAAA and PTR for `mail.example.com`) are set up once. Every hosted domain then needs its own MX, SPF, DKIM and DMARC records pointing at that hostname, and self-service domains an ownership TXT record (`smail-verify=…`). The admin panel (*Admin → Domains → a domain*) lists the exact values for each domain and can check them live; the sections below explain what each record does.
+
 > **Check this first:** many cloud and residential providers (AWS, GCP, Azure, DigitalOcean, most ISPs) **block outbound port 25** by default. If it's blocked, smail can't deliver to external domains (the outbound queue in `internal/mta` dials the remote MX on port 25). Ask your provider to unblock it, or pick a host that allows SMTP.
 
 ---
@@ -84,13 +86,13 @@ example.com.   3600  IN  TXT  "v=spf1 ip4:203.0.113.10 ip6:2001:db8::10 -all"
 
 ## 7. DKIM: cryptographically sign outgoing mail
 
-smail signs every message it relays to remote servers once `DKIM_KEY_FILE` is set. Generate a key and print the record to publish:
+smail signs every message it relays to remote servers with the key of the sender's domain. Keys are generated automatically and stored in the database; print the record to publish (also shown in the admin panel):
 
 ```bash
-smail dkim-keygen /mail_data/dkim.pem          # Docker: docker exec smail /app/smail dkim-keygen /mail_data/dkim.pem
-# then set DKIM_KEY_FILE=/mail_data/dkim.pem and restart
-smail dkim-record                               # prints the record again later
+smail dkim-record example.com                   # Docker: docker exec smail /app/smail dkim-record example.com
 ```
+
+For the primary domain you can instead pin a key file: `smail dkim-keygen /mail_data/dkim.pem`, then set `DKIM_KEY_FILE=/mail_data/dkim.pem` and restart.
 
 ```dns
 smail._domainkey.example.com.  3600  IN  TXT  "v=DKIM1; k=rsa; p=MIIBIjANBgkqh...IDAQAB"

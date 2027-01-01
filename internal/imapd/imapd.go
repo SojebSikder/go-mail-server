@@ -44,6 +44,11 @@ func NewBackend(st *store.Store, cfg *config.Config, log *slog.Logger) *Backend 
 // plaintext LOGIN is allowed (development only).
 func NewServer(be *Backend, tlsCfg *tls.Config) *server.Server {
 	s := server.New(be)
+	// Enable drops extensions that override MOVE/IDLE/UNSELECT, so the
+	// extension only starts handing out commands once it is registered.
+	ext := &extension{}
+	s.Enable(ext)
+	ext.armed = true
 	s.TLSConfig = tlsCfg
 	s.AllowInsecureAuth = tlsCfg == nil
 	s.AutoLogout = 30 * time.Minute
@@ -87,9 +92,14 @@ func (b *Backend) Login(ci *imap.ConnInfo, username, password string) (backend.U
 	return &user{b: b, u: u}, nil
 }
 
+// user is one logged-in IMAP connection.
 type user struct {
 	b *Backend
 	u *store.User
+
+	// condstore is set once the client used a CONDSTORE-enabling command
+	// (RFC 7162 3.1); MODSEQ is then reported with every flag change.
+	condstore bool
 }
 
 func (u *user) Username() string { return u.u.Address }
@@ -104,7 +114,7 @@ func (u *user) ListMailboxes(subscribed bool) ([]backend.Mailbox, error) {
 		if subscribed && !mb.Subscribed {
 			continue
 		}
-		out = append(out, &mailbox{b: u.b, mb: mb})
+		out = append(out, &mailbox{b: u.b, u: u, mb: mb})
 	}
 	return out, nil
 }
@@ -114,7 +124,7 @@ func (u *user) GetMailbox(name string) (backend.Mailbox, error) {
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	return &mailbox{b: u.b, mb: *mb}, nil
+	return &mailbox{b: u.b, u: u, mb: *mb}, nil
 }
 
 func (u *user) CreateMailbox(name string) error {
@@ -147,9 +157,25 @@ func mapErr(err error) error {
 	return err
 }
 
+// entry is a message as known to the client of one IMAP session.
+type entry struct {
+	id     uint
+	uid    uint32
+	modseq uint64 // last mod-sequence the client has been told about
+}
+
 type mailbox struct {
 	b  *Backend
+	u  *user
 	mb store.Mailbox
+
+	// Only used while selected: the messages the client knows, in sequence
+	// number order. Sequence numbers are resolved against this snapshot, so
+	// they change only when the client is told (EXPUNGE/EXISTS responses from
+	// poll), whatever other sessions or SMTP delivery do meanwhile.
+	snap     []entry
+	maxUID   uint32 // highest UID announced to the client
+	readOnly bool
 }
 
 var permanentFlags = []string{imap.SeenFlag, imap.AnsweredFlag, imap.FlaggedFlag, imap.DeletedFlag, imap.DraftFlag}
@@ -164,6 +190,7 @@ func (m *mailbox) Info() (*imap.MailboxInfo, error) {
 	return info, nil
 }
 
+// Status serves STATUS for any mailbox, straight from the database.
 func (m *mailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error) {
 	mb, err := m.b.Store.GetMailboxByID(m.mb.ID)
 	if err != nil {
@@ -195,6 +222,9 @@ func (m *mailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error) {
 					st.Unseen++
 				}
 			}
+		case statusHighestModSeq:
+			m.u.condstore = true
+			st.Items[it] = modSeqAtom(mb.HighestModSeq)
 		}
 	}
 	return st, nil
@@ -207,39 +237,81 @@ func (m *mailbox) SetSubscribed(sub bool) error {
 
 func (m *mailbox) Check() error { return nil }
 
-// selection resolves a (possibly dynamic, "*") sequence set against the
-// current mailbox contents and returns the matching messages with their
-// sequence numbers.
-func (m *mailbox) selection(uid bool, seqset *imap.SeqSet) ([]store.Message, []uint32, error) {
+// open takes the snapshot when the mailbox is selected and returns the
+// sequence number of the first unseen message (0 if none).
+func (m *mailbox) open() (firstUnseen uint32, err error) {
+	// Read the mailbox row before the messages: the HIGHESTMODSEQ reported
+	// can then never cover a change the snapshot does not reflect.
+	mb, err := m.b.Store.GetMailboxByID(m.mb.ID)
+	if err != nil {
+		return 0, err
+	}
+	m.mb = *mb
+	metas, err := m.b.Store.ListMessageMeta(mb.ID)
+	if err != nil {
+		return 0, err
+	}
+	m.snap = make([]entry, len(metas))
+	m.maxUID = 0
+	for i, msg := range metas {
+		m.snap[i] = entry{id: msg.ID, uid: msg.UID, modseq: msg.ModSeq}
+		m.maxUID = msg.UID
+		if firstUnseen == 0 && !store.HasFlag(msg.Flags, imap.SeenFlag) {
+			firstUnseen = uint32(i + 1)
+		}
+	}
+	return firstUnseen, nil
+}
+
+// current loads the messages of the mailbox keyed by id.
+func (m *mailbox) current() (map[uint]store.Message, []store.Message, error) {
 	metas, err := m.b.Store.ListMessageMeta(m.mb.ID)
 	if err != nil {
 		return nil, nil, err
 	}
+	byID := make(map[uint]store.Message, len(metas))
+	for _, msg := range metas {
+		byID[msg.ID] = msg
+	}
+	return byID, metas, nil
+}
+
+// selection resolves a (possibly dynamic, "*") sequence or UID set against
+// the snapshot. It returns the snapshot positions of the matching messages
+// and their current metadata; messages deleted meanwhile are skipped.
+func (m *mailbox) selection(uid bool, seqset *imap.SeqSet) ([]int, []store.Message, error) {
+	byID, _, err := m.current()
+	if err != nil {
+		return nil, nil, err
+	}
 	var max uint32
-	if len(metas) > 0 {
+	if n := len(m.snap); n > 0 {
 		if uid {
-			max = metas[len(metas)-1].UID
+			max = m.snap[n-1].uid
 		} else {
-			max = uint32(len(metas))
+			max = uint32(n)
 		}
 	}
 	set := resolveStar(seqset, max)
+	var pos []int
 	var msgs []store.Message
-	var seqs []uint32
-	for i, msg := range metas {
-		seq := uint32(i + 1)
-		id := seq
+	for i, e := range m.snap {
+		id := uint32(i + 1)
 		if uid {
-			id = msg.UID
+			id = e.uid
 		}
-		if set.Contains(id) {
+		if !set.Contains(id) {
+			continue
+		}
+		if msg, ok := byID[e.id]; ok {
+			pos = append(pos, i)
 			msgs = append(msgs, msg)
-			seqs = append(seqs, seq)
 		}
 	}
-	return msgs, seqs, nil
+	return pos, msgs, nil
 }
 
+// resolveStar replaces "*" in a sequence set with the largest number in use.
 func resolveStar(in *imap.SeqSet, max uint32) *imap.SeqSet {
 	if in == nil || !in.Dynamic() {
 		return in
@@ -263,10 +335,71 @@ func resolveStar(in *imap.SeqSet, max uint32) *imap.SeqSet {
 	return out
 }
 
+// poll brings the snapshot up to date and returns the untagged responses
+// that tell the client: EXPUNGE for removed messages, FETCH for flag
+// changes made elsewhere and EXISTS for new messages. With expunge false,
+// removed messages stay in the snapshot (and are skipped by commands):
+// RFC 3501 7.4.1 forbids EXPUNGE responses during FETCH, STORE and SEARCH,
+// while EXISTS and FETCH responses are allowed.
+func (m *mailbox) poll(expunge bool) ([]imap.WriterTo, error) {
+	byID, metas, err := m.current()
+	if err != nil {
+		return nil, err
+	}
+	var out []imap.WriterTo
+	// from the end, so each number is valid at the time it is sent
+	for i := len(m.snap) - 1; i >= 0 && expunge; i-- {
+		if _, ok := byID[m.snap[i].id]; !ok {
+			out = append(out, imap.NewUntaggedResp([]interface{}{uint32(i + 1), imap.RawString("EXPUNGE")}))
+			m.snap = append(m.snap[:i], m.snap[i+1:]...)
+		}
+	}
+	for i := range m.snap {
+		msg, ok := byID[m.snap[i].id]
+		if ok && msg.ModSeq > m.snap[i].modseq {
+			m.snap[i].modseq = msg.ModSeq
+			out = append(out, m.flagsResp(uint32(i+1), msg, true, true))
+		}
+	}
+	added := false
+	for _, msg := range metas {
+		if msg.UID > m.maxUID {
+			m.snap = append(m.snap, entry{id: msg.ID, uid: msg.UID, modseq: msg.ModSeq})
+			m.maxUID = msg.UID
+			added = true
+		}
+	}
+	if added {
+		out = append(out, imap.NewUntaggedResp([]interface{}{uint32(len(m.snap)), imap.RawString("EXISTS")}))
+	}
+	return out, nil
+}
+
+// flagsResp builds "* seq FETCH (UID u FLAGS (...) MODSEQ (n))", adding
+// MODSEQ only once CONDSTORE is enabled.
+func (m *mailbox) flagsResp(seq uint32, msg store.Message, withUID, withFlags bool) imap.WriterTo {
+	var fields []interface{}
+	if withUID {
+		fields = append(fields, imap.RawString("UID"), msg.UID)
+	}
+	if withFlags {
+		flags := store.ParseFlags(msg.Flags)
+		list := make([]interface{}, len(flags))
+		for i, f := range flags {
+			list[i] = imap.RawString(f)
+		}
+		fields = append(fields, imap.RawString("FLAGS"), list)
+	}
+	if m.u.condstore {
+		fields = append(fields, imap.RawString("MODSEQ"), []interface{}{modSeqAtom(msg.ModSeq)})
+	}
+	return imap.NewUntaggedResp([]interface{}{seq, imap.RawString("FETCH"), fields})
+}
+
 func needsBody(items []imap.FetchItem) (body, markSeen bool) {
 	for _, it := range items {
 		switch it {
-		case imap.FetchFlags, imap.FetchInternalDate, imap.FetchRFC822Size, imap.FetchUid:
+		case imap.FetchFlags, imap.FetchInternalDate, imap.FetchRFC822Size, imap.FetchUid, fetchModSeq:
 		case imap.FetchEnvelope, imap.FetchBody, imap.FetchBodyStructure, imap.FetchRFC822Header:
 			body = true
 		case imap.FetchRFC822, imap.FetchRFC822Text:
@@ -281,19 +414,48 @@ func needsBody(items []imap.FetchItem) (body, markSeen bool) {
 	return
 }
 
+func hasItem(items []imap.FetchItem, item imap.FetchItem) bool {
+	for _, it := range items {
+		if it == item {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *mailbox) ListMessages(uid bool, seqset *imap.SeqSet, items []imap.FetchItem, ch chan<- *imap.Message) error {
 	defer close(ch)
-	msgs, seqs, err := m.selection(uid, seqset)
+	return m.listMessages(uid, seqset, items, 0, false, ch)
+}
+
+// listMessages serves FETCH. changedSince > 0 restricts it to messages
+// changed after that mod-sequence (CONDSTORE CHANGEDSINCE); withModSeq adds
+// the MODSEQ item.
+func (m *mailbox) listMessages(uid bool, seqset *imap.SeqSet, items []imap.FetchItem, changedSince uint64, withModSeq bool, ch chan<- *imap.Message) error {
+	pos, msgs, err := m.selection(uid, seqset)
 	if err != nil {
 		return err
 	}
 	loadBody, markSeen := needsBody(items)
-	for i, msg := range msgs {
+	markSeen = markSeen && !m.readOnly
+	for k, msg := range msgs {
+		if changedSince > 0 && msg.ModSeq <= changedSince {
+			continue
+		}
+		e := &m.snap[pos[k]]
+		its := items
 		if markSeen && !store.HasFlag(msg.Flags, imap.SeenFlag) {
-			flags := append(store.ParseFlags(msg.Flags), imap.SeenFlag)
-			if err := m.b.Store.SetMessageFlags(msg.ID, flags); err == nil {
-				msg.Flags = store.JoinFlags(flags)
+			res, err := m.b.Store.UpdateFlags(msg.ID, func(f []string) []string { return append(f, imap.SeenFlag) }, 0)
+			if err == nil {
+				msg.Flags, msg.ModSeq = res.Flags, res.ModSeq
+				// RFC 3501 6.4.5: report the implicit \Seen change
+				if !hasItem(its, imap.FetchFlags) {
+					its = append(append([]imap.FetchItem{}, its...), imap.FetchFlags)
+				}
 			}
+		}
+		if hasItem(its, imap.FetchFlags) && msg.ModSeq > e.modseq {
+			e.modseq = msg.ModSeq // the client now has the current flags
 		}
 		var raw []byte
 		if loadBody {
@@ -301,10 +463,13 @@ func (m *mailbox) ListMessages(uid bool, seqset *imap.SeqSet, items []imap.Fetch
 				return err
 			}
 		}
-		fetched, err := fetch(msg, raw, seqs[i], items)
+		fetched, err := fetch(msg, raw, uint32(pos[k]+1), its)
 		if err != nil {
 			m.b.Log.Warn("IMAP fetch failed", "message_id", msg.ID, "err", err)
 			continue
+		}
+		if withModSeq {
+			fetched.Items[fetchModSeq] = []interface{}{modSeqAtom(msg.ModSeq)}
 		}
 		ch <- fetched
 	}
@@ -344,6 +509,8 @@ func fetch(msg store.Message, raw []byte, seq uint32, items []imap.FetchItem) (*
 			out.Size = msg.Size
 		case imap.FetchUid:
 			out.Uid = msg.UID
+		case fetchModSeq:
+			// filled in by the caller
 		default:
 			sec, err := imap.ParseBodySectionName(it)
 			if err != nil {
@@ -365,28 +532,40 @@ func fetch(msg store.Message, raw []byte, seq uint32, items []imap.FetchItem) (*
 }
 
 func (m *mailbox) SearchMessages(uid bool, c *imap.SearchCriteria) ([]uint32, error) {
-	metas, err := m.b.Store.ListMessageMeta(m.mb.ID)
+	ids, _, err := m.search(uid, c, 0)
+	return ids, err
+}
+
+// search matches the snapshot against c, skipping messages whose
+// mod-sequence is below minModSeq (CONDSTORE MODSEQ criterion). It also
+// returns the highest mod-sequence among the matches.
+func (m *mailbox) search(uid bool, c *imap.SearchCriteria, minModSeq uint64) ([]uint32, uint64, error) {
+	byID, _, err := m.current()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	onlyFlags := criteriaFlagsOnly(c)
 	var ids []uint32
-	for i, msg := range metas {
+	var highest uint64
+	for i, e := range m.snap {
+		msg, ok := byID[e.id]
+		if !ok || msg.ModSeq < minModSeq {
+			continue
+		}
 		seq := uint32(i + 1)
-		var e *message.Entity
+		var ent *message.Entity
 		if onlyFlags {
-			e, _ = message.Read(strings.NewReader("\r\n"))
+			ent, _ = message.Read(strings.NewReader("\r\n"))
 		} else {
 			raw, err := m.b.Store.GetRaw(msg.ID)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
-			if e, err = message.Read(bytes.NewReader(raw)); err != nil && e == nil {
+			if ent, err = message.Read(bytes.NewReader(raw)); err != nil && ent == nil {
 				continue
 			}
 		}
-		ok, err := backendutil.Match(e, seq, msg.UID, msg.InternalDate, store.ParseFlags(msg.Flags), c)
-		if err != nil || !ok {
+		if ok, err := backendutil.Match(ent, seq, msg.UID, msg.InternalDate, store.ParseFlags(msg.Flags), c); err != nil || !ok {
 			continue
 		}
 		if uid {
@@ -394,8 +573,9 @@ func (m *mailbox) SearchMessages(uid bool, c *imap.SearchCriteria) ([]uint32, er
 		} else {
 			ids = append(ids, seq)
 		}
+		highest = max(highest, msg.ModSeq)
 	}
-	return ids, nil
+	return ids, highest, nil
 }
 
 // criteriaFlagsOnly reports whether a search can be answered without bodies.
@@ -426,20 +606,21 @@ func (m *mailbox) CreateMessage(flags []string, date time.Time, body imap.Litera
 		return err
 	}
 	if int64(len(raw)) > m.b.Cfg.MaxMessageBytes {
-		return fmt.Errorf("message exceeds %d bytes", m.b.Cfg.MaxMessageBytes)
+		return &imap.ErrStatusResp{Resp: &imap.StatusResp{Type: imap.StatusRespNo, Code: "TOOBIG",
+			Info: fmt.Sprintf("message exceeds %d bytes", m.b.Cfg.MaxMessageBytes)}}
 	}
 	_, err = m.b.Store.AppendMessage(m.mb.ID, raw, flags, date)
-	return err
+	return quotaErr(err)
 }
 
 func (m *mailbox) UpdateMessagesFlags(uid bool, seqset *imap.SeqSet, op imap.FlagsOp, flags []string) error {
-	msgs, _, err := m.selection(uid, seqset)
+	_, msgs, err := m.selection(uid, seqset)
 	if err != nil {
 		return err
 	}
 	for _, msg := range msgs {
-		updated := backendutil.UpdateFlags(store.ParseFlags(msg.Flags), op, flags)
-		if err := m.b.Store.SetMessageFlags(msg.ID, updated); err != nil {
+		fn := func(old []string) []string { return backendutil.UpdateFlags(old, op, flags) }
+		if _, err := m.b.Store.UpdateFlags(msg.ID, fn, 0); err != nil {
 			return err
 		}
 	}
@@ -467,34 +648,39 @@ func (m *mailbox) CopyMessages(uid bool, seqset *imap.SeqSet, dest string) error
 	if err != nil {
 		return err
 	}
-	msgs, _, err := m.selection(uid, seqset)
+	_, msgs, err := m.selection(uid, seqset)
 	if err != nil {
 		return err
 	}
-	return m.b.Store.CopyMessages(ids(msgs), destID)
+	return quotaErr(m.b.Store.CopyMessages(ids(msgs), destID))
 }
 
-// MoveMessages implements the MOVE extension (RFC 6851).
+// MoveMessages implements the MOVE extension (RFC 6851). The EXPUNGE
+// responses are sent by the poll that follows the command.
 func (m *mailbox) MoveMessages(uid bool, seqset *imap.SeqSet, dest string) error {
 	destID, err := m.destID(dest)
 	if err != nil {
 		return err
 	}
-	msgs, _, err := m.selection(uid, seqset)
+	if destID == m.mb.ID {
+		return nil
+	}
+	_, msgs, err := m.selection(uid, seqset)
 	if err != nil {
 		return err
 	}
 	return m.b.Store.MoveMessages(ids(msgs), destID)
 }
 
+// Expunge permanently removes the \Deleted messages the client knows about.
 func (m *mailbox) Expunge() error {
-	metas, err := m.b.Store.ListMessageMeta(m.mb.ID)
+	byID, _, err := m.current()
 	if err != nil {
 		return err
 	}
 	var del []uint
-	for _, msg := range metas {
-		if store.HasFlag(msg.Flags, imap.DeletedFlag) {
+	for _, e := range m.snap {
+		if msg, ok := byID[e.id]; ok && store.HasFlag(msg.Flags, imap.DeletedFlag) {
 			del = append(del, msg.ID)
 		}
 	}

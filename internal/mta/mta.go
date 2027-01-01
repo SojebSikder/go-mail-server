@@ -1,5 +1,6 @@
-// Package mta routes accepted mail: local recipients are written to their
-// INBOX, remote recipients go through a persistent retry queue.
+// Package mta routes accepted mail: recipients on hosted domains are
+// written to their INBOX, remote recipients go through a persistent retry
+// queue. Outbound mail is DKIM-signed with the key of the sender's domain.
 package mta
 
 import (
@@ -7,6 +8,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/smtp"
@@ -17,8 +19,12 @@ import (
 
 	"sojebsikder/go-smtp-server/internal/config"
 	"sojebsikder/go-smtp-server/internal/mailmsg"
+	"sojebsikder/go-smtp-server/internal/ratelimit"
 	"sojebsikder/go-smtp-server/internal/store"
 )
+
+// ErrSendLimit is returned when an account exceeds SEND_LIMIT_PER_HOUR.
+var ErrSendLimit = errors.New("hourly sending limit reached")
 
 // Retry schedule for temporary failures; the last step repeats until
 // MaxQueueAge, after which the message is bounced.
@@ -41,9 +47,13 @@ const (
 type Agent struct {
 	cfg   *config.Config
 	store *store.Store
-	dkim  *DKIMSigner
 	log   *slog.Logger
 	wake  chan struct{}
+
+	fileDKIM  *DKIMSigner // DKIM_KEY_FILE, pinned to the primary domain
+	dkimMu    sync.Mutex
+	signers   map[string]*DKIMSigner
+	sendLimit *ratelimit.FailureLimiter
 
 	// Hooks overridable in tests.
 	LookupMX   func(ctx context.Context, domain string) ([]*net.MX, error)
@@ -57,6 +67,8 @@ type Agent struct {
 func New(cfg *config.Config, st *store.Store, log *slog.Logger) (*Agent, error) {
 	a := &Agent{
 		cfg: cfg, store: st, log: log, wake: make(chan struct{}, 1),
+		signers:    map[string]*DKIMSigner{},
+		sendLimit:  ratelimit.NewFailureLimiter(max(cfg.SendLimitPerHour, 1), time.Hour),
 		LookupMX:   net.DefaultResolver.LookupMX,
 		LookupHost: net.DefaultResolver.LookupHost,
 		Dial: func(ctx context.Context, addr string) (net.Conn, error) {
@@ -67,49 +79,115 @@ func New(cfg *config.Config, st *store.Store, log *slog.Logger) (*Agent, error) 
 		Now:        time.Now,
 	}
 	if cfg.DKIMKeyFile != "" {
-		s, err := LoadDKIMSigner(cfg.DKIMKeyFile, cfg.Domain, cfg.DKIMSelector)
-		if err != nil {
-			return nil, fmt.Errorf("DKIM: %w", err)
+		if cfg.Domain == "" {
+			return nil, errors.New("DKIM_KEY_FILE requires MAIL_DOMAIN")
 		}
-		a.dkim = s
-		log.Info("DKIM signing enabled", "domain", cfg.Domain, "selector", cfg.DKIMSelector)
-	} else {
-		log.Warn("DKIM_KEY_FILE not set: outbound mail is unsigned and likely to be marked as spam")
+		s, err := LoadDKIMSigner(cfg.DKIMKeyFile, cfg.Domain, cfg.DKIMSelector)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// e.g. the compose default on a fresh install: use a generated key
+			log.Warn("DKIM_KEY_FILE does not exist, using a generated key", "file", cfg.DKIMKeyFile, "domain", cfg.Domain)
+		case err != nil:
+			return nil, fmt.Errorf("DKIM: %w", err)
+		default:
+			a.fileDKIM = s
+			log.Info("DKIM key file loaded", "domain", cfg.Domain, "selector", cfg.DKIMSelector)
+		}
 	}
 	return a, nil
 }
 
-// DKIM returns the signer (nil when disabled).
-func (a *Agent) DKIM() *DKIMSigner { return a.dkim }
+// SignerFor returns the DKIM signer of a hosted domain, generating and
+// storing a key the first time it is needed.
+func (a *Agent) SignerFor(domain string) (*DKIMSigner, error) {
+	domain = strings.ToLower(domain)
+	if a.fileDKIM != nil && domain == a.fileDKIM.Domain {
+		return a.fileDKIM, nil
+	}
+	a.dkimMu.Lock()
+	defer a.dkimMu.Unlock()
+	d, err := a.store.GetDomain(domain)
+	if err != nil {
+		return nil, err
+	}
+	if s, ok := a.signers[domain]; ok && s.keyPEM == d.DKIMKey {
+		return s, nil
+	}
+	if d.DKIMKey == "" {
+		keyPEM, _, err := GenerateDKIMKeyPEM()
+		if err != nil {
+			return nil, err
+		}
+		if d.DKIMSelector == "" {
+			d.DKIMSelector = a.cfg.DKIMSelector
+		}
+		d.DKIMKey = string(keyPEM)
+		if err := a.store.SetDomainDKIM(d.ID, d.DKIMSelector, d.DKIMKey); err != nil {
+			return nil, err
+		}
+		a.log.Info("generated DKIM key", "domain", domain, "selector", d.DKIMSelector)
+	}
+	s, err := ParseDKIMSigner([]byte(d.DKIMKey), domain, d.DKIMSelector)
+	if err != nil {
+		return nil, err
+	}
+	s.keyPEM = d.DKIMKey
+	a.signers[domain] = s
+	return s, nil
+}
 
 // Submit routes a message from an authenticated local user. A copy is saved
-// to the sender's Sent folder.
+// to the sender's Sent folder. It fails with store.ErrNotVerified or
+// store.ErrSuspended when the account may not send, and with ErrSendLimit
+// when the hourly limit of external recipients is exhausted.
 func (a *Agent) Submit(sender *store.User, rcpts []string, raw []byte) error {
+	if err := a.store.SenderAllowed(sender); err != nil {
+		return err
+	}
 	raw = mailmsg.NormalizeCRLF(raw)
 
-	outbound := raw
 	var remote []string
 	for _, rcpt := range rcpts {
-		if a.cfg.IsLocalAddress(rcpt) {
-			if err := a.store.DeliverLocal(a.cfg.ResolveAlias(rcpt), raw); err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					a.bounce(sender.Address, rcpt, raw, permanent("5.1.1 mailbox does not exist"))
-					continue
-				}
-				return fmt.Errorf("local delivery to %s: %w", rcpt, err)
-			}
+		if !a.store.IsLocalAddress(a.cfg.ResolveAlias(rcpt)) {
+			remote = append(remote, rcpt)
+		}
+	}
+	if limit := a.cfg.SendLimitPerHour; limit > 0 && len(remote) > 0 {
+		if a.sendLimit.Count(sender.Address)+len(remote) > limit {
+			a.log.Warn("send limit reached", "user", sender.Address, "limit", limit)
+			return ErrSendLimit
+		}
+		for range remote {
+			a.sendLimit.Fail(sender.Address)
+		}
+	}
+
+	for _, rcpt := range rcpts {
+		target := a.cfg.ResolveAlias(rcpt)
+		if !a.store.IsLocalAddress(target) {
 			continue
 		}
-		remote = append(remote, rcpt)
+		u, err := a.store.ResolveRecipient(target)
+		if err == nil {
+			err = a.store.AppendToFolder(u.ID, "INBOX", raw, nil)
+		}
+		switch {
+		case err == nil:
+		case errors.Is(err, store.ErrNotFound):
+			a.bounce(sender.Address, rcpt, raw, permanent("5.1.1 mailbox does not exist"))
+		case errors.Is(err, store.ErrQuotaExceeded):
+			a.bounce(sender.Address, rcpt, raw, permanent("5.2.2 mailbox full"))
+		default:
+			return fmt.Errorf("local delivery to %s: %w", rcpt, err)
+		}
 	}
 
 	if len(remote) > 0 {
-		if a.dkim != nil {
-			signed, err := a.dkim.Sign(raw)
-			if err != nil {
-				return fmt.Errorf("DKIM sign: %w", err)
-			}
-			outbound = signed
+		outbound := raw
+		if s, err := a.SignerFor(store.DomainOf(sender.Address)); err != nil {
+			a.log.Warn("no DKIM key, sending unsigned", "domain", store.DomainOf(sender.Address), "err", err)
+		} else if outbound, err = s.Sign(raw); err != nil {
+			return fmt.Errorf("DKIM sign: %w", err)
 		}
 		for _, rcpt := range remote {
 			if err := a.store.Enqueue(sender.Address, rcpt, outbound); err != nil {

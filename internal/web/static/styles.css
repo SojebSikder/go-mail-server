@@ -419,3 +419,36 @@ body {
     font-size: 12px;
   }
 }
+
+/* --- Admin --- */
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+.tab { padding: 8px 14px; color: var(--text-secondary); text-decoration: none; font-size: 14px; font-weight: 500; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tab.active, .tab:hover { color: var(--primary); border-bottom-color: var(--primary); }
+.table-scroll { overflow-x: auto; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.data-table th { text-align: left; font-weight: 600; color: var(--text-secondary); padding: 10px 16px; border-bottom: 1px solid var(--border); }
+.data-table td { padding: 10px 16px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.data-table tr:last-child td { border-bottom: none; }
+.form-card .data-table th, .form-card .data-table td { padding-left: 0; }
+.data-table a { color: var(--primary); text-decoration: none; }
+.dns-table code { font-size: 12px; }
+code.wrap { word-break: break-all; white-space: pre-wrap; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: flex-start; justify-content: flex-end; }
+.row-actions form { display: inline; }
+.row-actions details { display: inline-block; }
+.row-actions details[open] { flex-basis: 100%; }
+.row-actions summary { list-style: none; cursor: pointer; }
+.row-actions summary::-webkit-details-marker { display: none; }
+.pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; vertical-align: middle; }
+.pill-ok { background: #dcfce7; color: #166534; }
+.pill-warn { background: #fef3c7; color: #92400e; }
+.pill-bad { background: #fee2e2; color: #991b1b; }
+.inline-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.inline-form .form-control { width: auto; flex: 1 1 180px; }
+.inline-form span { color: var(--text-secondary); }
+.form-card label.checkbox { display: flex; gap: 8px; align-items: center; font-weight: 400; }
+.form-card label.checkbox input { width: auto; }
+.danger-zone { border-color: #fecaca; }
+.danger-link { color: var(--danger); }
+.quota-meter { width: 100%; max-width: 320px; height: 10px; }
+.auth-lead { margin-bottom: 16px; }

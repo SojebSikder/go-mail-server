@@ -312,3 +312,60 @@ func TestDMARCEnforcement(t *testing.T) {
 		t.Fatalf("Authentication-Results missing:\n%s", raw)
 	}
 }
+
+func TestMultiTenantInbound(t *testing.T) {
+	e := setup(t, nil)
+	org, _ := e.st.CreateOrganization("Acme")
+	e.st.AddDomain(org.ID, "acme.test", true)
+	carol, _ := e.st.CreateUser("carol@acme.test", "carolpassword", false)
+	e.st.CreateAlias("sales@acme.test", "carol@acme.test")
+	pending, _ := e.st.CreateOrganization("Pending")
+	e.st.AddDomain(pending.ID, "pending.test", false)
+	e.st.CreateUser("dave@pending.test", "davepassword", false)
+
+	c, _ := smtp.Dial(e.inbound)
+	defer c.Close()
+	c.Mail("someone@remote.org", nil)
+	if err := c.Rcpt("dave@pending.test", nil); smtpCode(err) != 550 {
+		t.Fatalf("unverified domain must not receive mail: %v", err)
+	}
+	if err := c.Rcpt("carol@acme.test", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Rcpt("sales@acme.test", nil); err != nil {
+		t.Fatalf("alias: %v", err)
+	}
+	w, _ := c.Data()
+	io.WriteString(w, inMsg)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if m := e.messages(t, carol, "INBOX"); len(m) != 1 {
+		t.Fatalf("carol must get exactly one copy, got %d", len(m))
+	}
+
+	// over quota: refused at RCPT with a temporary error
+	e.st.SetUserQuota(carol.ID, 10)
+	c2, _ := smtp.Dial(e.inbound)
+	defer c2.Close()
+	c2.Mail("someone@remote.org", nil)
+	if err := c2.Rcpt("carol@acme.test", nil); smtpCode(err) != 452 {
+		t.Fatalf("over quota: %v", err)
+	}
+}
+
+func TestSubmissionFromUnverifiedDomain(t *testing.T) {
+	e := setup(t, nil)
+	org, _ := e.st.CreateOrganization("Pending")
+	e.st.AddDomain(org.ID, "pending.test", false)
+	e.st.CreateUser("dave@pending.test", "davepassword", false)
+
+	c, _ := smtp.Dial(e.submit)
+	defer c.Close()
+	if err := c.Auth(sasl.NewPlainClient("", "dave@pending.test", "davepassword")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Mail("dave@pending.test", nil); smtpCode(err) != 550 {
+		t.Fatalf("unverified domain must not send: %v", err)
+	}
+}

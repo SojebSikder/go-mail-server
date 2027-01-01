@@ -24,8 +24,18 @@
     <h2 class="section-title">Mail client setup</h2>
     <table class="setup-table">
         <tr><th>Username</th><td>{{.User}}</td></tr>
-        <tr><th>IMAP</th><td>mail server hostname, port 993 (SSL/TLS) or 143 (STARTTLS)</td></tr>
-        <tr><th>SMTP</th><td>mail server hostname, port 465 (SSL/TLS) or 587 (STARTTLS), password authentication</td></tr>
+        <tr><th>IMAP</th><td>{{.Hostname}}, port 993 (SSL/TLS) or 143 (STARTTLS)</td></tr>
+        <tr><th>SMTP</th><td>{{.Hostname}}, port 465 (SSL/TLS) or 587 (STARTTLS), password authentication</td></tr>
     </table>
+</div>
+
+<div class="card form-card">
+    <h2 class="section-title">Storage</h2>
+    {{if .Quota}}
+    <p>{{humanSize .Used}} of {{humanSize .Quota}} used ({{percent .Used .Quota}}%)</p>
+    <meter class="quota-meter" min="0" max="{{.Quota}}" high="{{.Quota}}" value="{{.Used}}"></meter>
+    {{else}}
+    <p>{{humanSize .Used}} used</p>
+    {{end}}
 </div>
 {{template "bottom" .}}

@@ -1,0 +1,62 @@
+{{template "top" .}}
+{{template "adminnav" .}}
+<h1 class="page-title">Accounts</h1>
+<div class="card">
+    <div class="table-scroll">
+    <table class="data-table">
+        <tr><th>Address</th><th>Storage</th><th>Role</th><th></th></tr>
+        {{range .Users}}
+        <tr>
+            <td>{{.Address}}{{if .Self}} <span class="muted">(you)</span>{{end}}</td>
+            <td>{{humanSize .Used}}{{if .Quota}} of {{humanSize .Quota}}<br><meter class="quota-meter" min="0" max="{{.Quota}}" high="{{.Quota}}" value="{{.Used}}"></meter>{{end}}</td>
+            <td>{{if .IsAdmin}}Admin{{else}}Member{{end}}</td>
+            <td class="row-actions">
+                {{if not .Self}}<form method="POST" action="/admin/users/{{.ID}}/admin"><button type="submit" class="btn btn-link">{{if .IsAdmin}}Revoke admin{{else}}Make admin{{end}}</button></form>{{end}}
+                <details>
+                    <summary class="btn btn-link">Reset password</summary>
+                    <form method="POST" action="/admin/users/{{.ID}}/password" class="inline-form">
+                        <input type="password" name="password" class="form-control" minlength="10" placeholder="New password" aria-label="New password" autocomplete="new-password" required>
+                        <button type="submit" class="btn btn-secondary">Set</button>
+                    </form>
+                </details>
+                <details>
+                    <summary class="btn btn-link">Quota</summary>
+                    <form method="POST" action="/admin/users/{{.ID}}/quota" class="inline-form">
+                        <input type="number" name="quota_mb" min="0" class="form-control" value="{{mb .User.QuotaBytes}}" aria-label="Quota in MB">
+                        <span class="muted">MB (0 = plan default)</span>
+                        <button type="submit" class="btn btn-secondary">Save</button>
+                    </form>
+                </details>
+                {{if not .Self}}
+                <details>
+                    <summary class="btn btn-link danger-link">Delete</summary>
+                    <form method="POST" action="/admin/users/{{.ID}}/delete" class="inline-form">
+                        <button type="submit" class="btn btn-danger">Delete {{.Address}} and all its mail</button>
+                    </form>
+                </details>
+                {{end}}
+            </td>
+        </tr>
+        {{end}}
+    </table>
+    </div>
+</div>
+
+<div class="card form-card">
+    <h2 class="section-title">Create an account</h2>
+    <form method="POST" action="/admin/users">
+        <div class="form-group inline-form">
+            <input type="text" name="local" value="{{with .Form}}{{.Local}}{{end}}" class="form-control" placeholder="firstname" aria-label="Username" pattern="[a-zA-Z0-9._+\-]+" required>
+            <span>@</span>
+            <select name="domain_id" class="form-control" aria-label="Domain">
+                {{range $d := .OrgDomains}}<option value="{{$d.ID}}"{{with $.Form}}{{if eq .DomainID (printf "%d" $d.ID)}} selected{{end}}{{end}}>{{$d.Name}}</option>{{end}}
+            </select>
+        </div>
+        <div class="form-group"><input type="password" name="password" class="form-control" placeholder="Password (at least 10 characters)" minlength="10" autocomplete="new-password" required></div>
+        <div class="form-group"><input type="password" name="password2" class="form-control" placeholder="Confirm password" minlength="10" autocomplete="new-password" required></div>
+        <div class="form-group"><label class="checkbox"><input type="checkbox" name="admin" value="1"> Organization admin (can manage domains and accounts)</label></div>
+        <button type="submit" class="btn btn-primary">Create account</button>
+    </form>
+    {{with .Org}}{{if .MaxUsers}}<p class="muted settings-note">Your plan allows {{.MaxUsers}} accounts{{if .QuotaBytes}} with {{humanSize .QuotaBytes}} of storage each{{end}}.</p>{{end}}{{end}}
+</div>
+{{template "bottom" .}}

@@ -21,6 +21,18 @@ import (
 
 func setup(t *testing.T) (*client.Client, *store.Store, *store.User) {
 	t.Helper()
+	addr, st, u := setupServer(t)
+	c, err := client.Dial(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Logout() })
+	return c, st, u
+}
+
+// setupServer starts a server with user bob and three INBOX messages.
+func setupServer(t *testing.T) (string, *store.Store, *store.User) {
+	t.Helper()
 	store.BcryptCost = bcrypt.MinCost
 	cfg := &config.Config{Domain: "example.com", Hostname: "mail.example.com", MaxMessageBytes: 1 << 20}
 	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"), cfg.Domain)
@@ -45,13 +57,7 @@ func setup(t *testing.T) (*client.Client, *store.Store, *store.User) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go Serve(ctx, NewServer(NewBackend(st, cfg, log), nil), ln, log)
-
-	c, err := client.Dial(ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Logout() })
-	return c, st, u
+	return ln.Addr().String(), st, u
 }
 
 func fetchAll(t *testing.T, c *client.Client, set string, uid bool, items ...imap.FetchItem) []*imap.Message {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"html/template"
 	"log/slog"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"github.com/microcosm-cc/bluemonday"
 
 	"sojebsikder/go-smtp-server/internal/config"
+	"sojebsikder/go-smtp-server/internal/dnscheck"
 	"sojebsikder/go-smtp-server/internal/mta"
 	"sojebsikder/go-smtp-server/internal/ratelimit"
 	"sojebsikder/go-smtp-server/internal/store"
@@ -34,6 +36,8 @@ type ctxKey struct{}
 
 var pageTitles = map[string]string{
 	"list.html": "Mail", "message.html": "Message", "compose.html": "Compose", "settings.html": "Settings",
+	"admin_domains.html": "Domains", "admin_domain.html": "Domain", "admin_users.html": "Accounts",
+	"signup.html": "Create your organization",
 }
 
 // Server is the webmail HTTP application.
@@ -45,6 +49,10 @@ type Server struct {
 	tmpl     *template.Template
 	policy   *bluemonday.Policy
 	failures *ratelimit.FailureLimiter
+	signups  *ratelimit.FailureLimiter
+
+	// DNS resolves records for domain verification (replaceable in tests).
+	DNS *dnscheck.Resolver
 }
 
 // New creates the web application.
@@ -53,6 +61,8 @@ func New(cfg *config.Config, st *store.Store, agent *mta.Agent, log *slog.Logger
 		"humanSize": humanSize,
 		"shortDate": shortDate,
 		"hasFlag":   store.HasFlag,
+		"percent":   percent,
+		"mb":        func(b int64) int64 { return b >> 20 },
 	}
 	tmpl := template.Must(template.New("").Funcs(funcs).ParseFS(contentFS, "templates/*.html"))
 
@@ -64,6 +74,8 @@ func New(cfg *config.Config, st *store.Store, agent *mta.Agent, log *slog.Logger
 		cfg: cfg, store: st, mta: agent, log: log.With("component", "web"),
 		tmpl: tmpl, policy: policy,
 		failures: ratelimit.NewFailureLimiter(10, 15*time.Minute),
+		signups:  ratelimit.NewFailureLimiter(5, time.Hour),
+		DNS:      dnscheck.NewResolver(),
 	}
 }
 
@@ -78,6 +90,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /login", s.handleLogin)
 	mux.HandleFunc("GET /register", s.handleRegisterPage)
 	mux.HandleFunc("POST /register", s.handleRegister)
+	mux.HandleFunc("GET /signup", s.handleSignupPage)
+	mux.HandleFunc("POST /signup", s.handleSignup)
 	mux.HandleFunc("POST /logout", s.handleLogout)
 
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/mail", http.StatusSeeOther) })
@@ -95,6 +109,24 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /send", s.auth(s.handleSend))
 	mux.Handle("GET /settings", s.auth(s.handleSettings))
 	mux.Handle("POST /settings/password", s.auth(s.handlePassword))
+
+	mux.Handle("GET /admin", s.admin(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/admin/domains", http.StatusSeeOther)
+	}))
+	mux.Handle("GET /admin/domains", s.admin(s.handleDomains))
+	mux.Handle("POST /admin/domains", s.admin(s.handleAddDomain))
+	mux.Handle("GET /admin/domains/{id}", s.admin(s.handleDomain))
+	mux.Handle("POST /admin/domains/{id}/verify", s.admin(s.handleVerifyDomain))
+	mux.Handle("POST /admin/domains/{id}/delete", s.admin(s.handleDeleteDomain))
+	mux.Handle("POST /admin/domains/{id}/catchall", s.admin(s.handleCatchAll))
+	mux.Handle("POST /admin/domains/{id}/aliases", s.admin(s.handleAddAlias))
+	mux.Handle("POST /admin/domains/{id}/aliases/{aid}/delete", s.admin(s.handleDeleteAlias))
+	mux.Handle("GET /admin/users", s.admin(s.handleUsers))
+	mux.Handle("POST /admin/users", s.admin(s.handleAddUser))
+	mux.Handle("POST /admin/users/{id}/delete", s.admin(s.handleDeleteUser))
+	mux.Handle("POST /admin/users/{id}/password", s.admin(s.handleResetPassword))
+	mux.Handle("POST /admin/users/{id}/admin", s.admin(s.handleToggleAdmin))
+	mux.Handle("POST /admin/users/{id}/quota", s.admin(s.handleSetQuota))
 
 	csrf := http.NewCrossOriginProtection()
 	if s.cfg.PublicURL != "" {
@@ -206,6 +238,11 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 			return
 		}
 		u, err := s.store.SessionUser(c.Value)
+		if err == nil {
+			if _, o, derr := s.store.UserDomain(u); derr != nil || o.Suspended {
+				err = store.ErrSuspended
+			}
+		}
 		if err != nil {
 			s.clearCookie(w)
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -244,7 +281,9 @@ func (s *Server) render(w http.ResponseWriter, status int, name string, data map
 		data["Title"] = pageTitles[name]
 	}
 	data["Domain"] = s.cfg.Domain
-	data["RegistrationEnabled"] = s.cfg.RegistrationEnabled
+	data["Hostname"] = s.cfg.Hostname
+	data["RegistrationEnabled"] = s.registrationEnabled()
+	data["SignupEnabled"] = s.cfg.SignupEnabled
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := s.tmpl.ExecuteTemplate(w, name, data); err != nil {
@@ -265,6 +304,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.store.Authenticate(username, r.FormValue("password"))
+	if errors.Is(err, store.ErrSuspended) {
+		s.render(w, http.StatusForbidden, "login.html", map[string]any{"Error": "This organization has been suspended. Contact the service operator.", "Username": username})
+		return
+	}
 	if err != nil {
 		s.failures.Fail(ip)
 		s.log.Warn("web login failed", "ip", ip, "user", username)
@@ -281,8 +324,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/mail", http.StatusSeeOther)
 }
 
+// registrationEnabled reports whether personal sign-up on the primary
+// domain is open.
+func (s *Server) registrationEnabled() bool {
+	return s.cfg.RegistrationEnabled && s.cfg.Domain != ""
+}
+
 func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
-	if !s.cfg.RegistrationEnabled {
+	if !s.registrationEnabled() {
 		http.NotFound(w, r)
 		return
 	}
@@ -290,7 +339,7 @@ func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if !s.cfg.RegistrationEnabled {
+	if !s.registrationEnabled() {
 		http.NotFound(w, r)
 		return
 	}
@@ -323,6 +372,77 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	s.failures.Fail("register:" + ip)
 	s.log.Info("user registered", "user", u.Address, "ip", ip)
 	http.Redirect(w, r, "/login?registered=1", http.StatusSeeOther)
+}
+
+func (s *Server) handleSignupPage(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.SignupEnabled {
+		http.NotFound(w, r)
+		return
+	}
+	s.render(w, http.StatusOK, "signup.html", nil)
+}
+
+// handleSignup creates an organization, its first domain and the admin
+// account, then signs the new admin in and shows the DNS setup.
+func (s *Server) handleSignup(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.SignupEnabled {
+		http.NotFound(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)
+	ip := s.clientIP(r)
+	form := map[string]any{
+		"Company":   strings.TrimSpace(r.FormValue("company")),
+		"NewDomain": strings.TrimSpace(r.FormValue("domain")),
+		"Username":  strings.TrimSpace(r.FormValue("username")),
+	}
+	fail := func(status int, msg string) {
+		form["Error"] = msg
+		s.render(w, status, "signup.html", form)
+	}
+	if s.signups.Blocked(ip) {
+		fail(http.StatusTooManyRequests, "Too many sign-ups from your network. Try again later.")
+		return
+	}
+	if r.FormValue("password") != r.FormValue("password2") {
+		fail(http.StatusBadRequest, "Passwords do not match.")
+		return
+	}
+	u, d, err := s.store.SignUp(form["Company"].(string), form["NewDomain"].(string), form["Username"].(string),
+		r.FormValue("password"), !s.cfg.DomainVerification)
+	if err != nil {
+		if msg := userError(err); msg != "" {
+			fail(http.StatusBadRequest, msg)
+			return
+		}
+		s.log.Error("sign-up failed", "err", err)
+		fail(http.StatusInternalServerError, "Could not create the organization.")
+		return
+	}
+	s.signups.Fail(ip)
+	s.log.Info("organization signed up", "domain", d.Name, "admin", u.Address, "ip", ip)
+	token, err := s.store.CreateSession(u.ID, sessionTTL)
+	if err != nil {
+		s.serverError(w, err)
+		return
+	}
+	s.setSessionCookie(w, token)
+	http.Redirect(w, r, fmt.Sprintf("/admin/domains/%d?msg=welcome", d.ID), http.StatusSeeOther)
+}
+
+// userError turns a validation error from the store into a message for the
+// user, or "" for internal errors.
+func userError(err error) string {
+	for _, e := range []error{store.ErrInvalidInput, store.ErrExists, store.ErrLimitReached} {
+		if errors.Is(err, e) {
+			msg := strings.TrimPrefix(err.Error(), e.Error()+": ")
+			if msg == e.Error() && e == store.ErrExists {
+				return "That name is already taken."
+			}
+			return strings.ToUpper(msg[:1]) + msg[1:] + "."
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

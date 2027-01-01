@@ -21,6 +21,7 @@
                 </a>
                 {{end}}
                 <a href="/settings" class="nav-item">Settings</a>
+                {{if .IsAdmin}}<a href="/admin/domains" class="nav-item{{if .Section}} active{{end}}">Admin</a>{{end}}
             </nav>
         </div>
         <form method="POST" action="/logout" class="logout-form">
@@ -31,8 +32,17 @@
         <form method="GET" action="/mail" class="search-bar">
             <input type="search" name="q" value="{{.Query}}" class="form-control" placeholder="Search mail" aria-label="Search mail">
         </form>
+        {{with .Unverified}}<div class="notice">The domain <strong>{{.Name}}</strong> is not verified yet, so it cannot send or receive mail.
+            {{if $.IsAdmin}}<a href="/admin/domains/{{.ID}}">Publish the DNS records and verify it</a>.{{else}}Ask your administrator to verify it.{{end}}</div>{{end}}
         {{if .Flash}}<div class="alert-ok">{{.Flash}}</div>{{end}}
         {{if .Error}}<div class="alert-error">{{.Error}}</div>{{end}}
+{{end}}
+
+{{define "adminnav"}}
+<nav class="tabs">
+    <a href="/admin/domains" class="tab{{if eq .Section "domains"}} active{{end}}">Domains</a>
+    <a href="/admin/users" class="tab{{if eq .Section "users"}} active{{end}}">Accounts</a>
+</nav>
 {{end}}
 
 {{define "bottom"}}

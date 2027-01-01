@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"sojebsikder/go-smtp-server/internal/config"
@@ -31,17 +30,32 @@ var version = "0.2.0"
 
 func showUsage() {
 	fmt.Print(`Usage:
-  smail start [options]           Run all services
-  smail useradd <address>         Create a user (password from SMAIL_PASSWORD or stdin)
-  smail passwd <address>          Change a user's password (same password input)
-  smail userdel <address>         Delete a user and all their mail
-  smail users                     List users
-  smail queue                     Show the outbound delivery queue
-  smail dkim-keygen <keyfile>     Generate a DKIM key and print its DNS record
-  smail dkim-record               Print the DNS record for DKIM_KEY_FILE
-  smail healthcheck [URL]          Exit 0 if the web health endpoint is OK (for Docker)
-  smail version
-  smail help
+  smail start [options]             Run all services
+  smail help | version
+
+Accounts (password from SMAIL_PASSWORD or stdin):
+  smail useradd [--admin] <address> Create an account (--admin: organization admin)
+  smail passwd <address>            Change an account's password
+  smail userdel <address>           Delete an account and all its mail
+  smail users                       List accounts
+  smail admin <address> [--revoke]  Grant or revoke organization admin rights
+
+Domains and organizations (tenants):
+  smail domains                     List hosted domains
+  smail domain-add <domain> [--org ID | --name ORGNAME]
+                                    Add a verified domain (new organization by default)
+  smail domain-verify <domain>      Mark a domain as verified without the DNS check
+  smail domain-del <domain>         Delete a domain with its accounts and mail
+  smail orgs                        List organizations with usage and limits
+  smail org-set <id> [--name N] [--max-domains N] [--max-users N] [--quota BYTES]
+                     [--suspend | --unsuspend]
+  smail org-del <id>                Delete an organization with everything in it
+
+Mail:
+  smail queue                       Show the outbound delivery queue
+  smail dkim-record [domain]        Print a domain's DKIM record (creates the key if needed)
+  smail dkim-keygen <keyfile>       Generate a key file for DKIM_KEY_FILE (primary domain)
+  smail healthcheck [URL]           Exit 0 if the web health endpoint is OK (for Docker)
 
 Options for start (set a port to "" to disable that listener):
   --bind ADDR              Address to bind (default: all interfaces)
@@ -76,70 +90,15 @@ func main() {
 	}
 
 	var err error
-	switch cmd, args := os.Args[1], os.Args[2:]; cmd {
+	cmd, args := os.Args[1], os.Args[2:]
+	if run, ok := adminCommands[cmd]; ok {
+		err = withStore(cfg, func(st *store.Store) error { return run(cfg, st, args) })
+		cmd = ""
+	}
+	switch cmd {
+	case "":
 	case "start":
 		err = cmdStart(cfg, logger, args)
-	case "useradd":
-		err = withStore(cfg, func(st *store.Store) error {
-			addr, pw, err := addrAndPassword(args)
-			if err != nil {
-				return err
-			}
-			u, err := st.CreateUser(addr, pw, true)
-			if err != nil {
-				return err
-			}
-			fmt.Println("created", u.Address)
-			return nil
-		})
-	case "passwd":
-		err = withStore(cfg, func(st *store.Store) error {
-			addr, pw, err := addrAndPassword(args)
-			if err != nil {
-				return err
-			}
-			if err := st.SetPassword(addr, pw); err != nil {
-				return err
-			}
-			fmt.Println("password changed for", st.NormalizeAddress(addr))
-			return nil
-		})
-	case "userdel":
-		err = withStore(cfg, func(st *store.Store) error {
-			if len(args) != 1 {
-				return errors.New("usage: smail userdel <address>")
-			}
-			if err := st.DeleteUser(args[0]); err != nil {
-				return err
-			}
-			fmt.Println("deleted", st.NormalizeAddress(args[0]))
-			return nil
-		})
-	case "users":
-		err = withStore(cfg, func(st *store.Store) error {
-			users, err := st.ListUsers()
-			if err != nil {
-				return err
-			}
-			for _, u := range users {
-				fmt.Printf("%s\t%s\n", u.Address, u.CreatedAt.Format(time.DateOnly))
-			}
-			return nil
-		})
-	case "queue":
-		err = withStore(cfg, func(st *store.Store) error {
-			q, err := st.ListQueued()
-			if err != nil {
-				return err
-			}
-			tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tFROM\tTO\tATTEMPTS\tNEXT\tLAST ERROR")
-			for _, m := range q {
-				fmt.Fprintf(tw, "%d\t%s\t%s\t%d\t%s\t%s\n", m.ID, m.Sender, m.Recipient, m.Attempts,
-					m.NextAttemptAt.Format(time.DateTime), m.LastError)
-			}
-			return tw.Flush()
-		})
 	case "dkim-keygen":
 		if len(args) != 1 {
 			err = errors.New("usage: smail dkim-keygen <keyfile>")
@@ -147,19 +106,11 @@ func main() {
 		}
 		var rec string
 		if rec, err = mta.GenerateDKIMKey(args[0]); err == nil {
-			printDKIM(cfg, rec)
-		}
-	case "dkim-record":
-		if cfg.DKIMKeyFile == "" {
-			err = errors.New("DKIM_KEY_FILE is not set")
-			break
-		}
-		var s *mta.DKIMSigner
-		if s, err = mta.LoadDKIMSigner(cfg.DKIMKeyFile, cfg.Domain, cfg.DKIMSelector); err == nil {
-			var rec string
-			if rec, err = s.PublicRecord(); err == nil {
-				printDKIM(cfg, rec)
+			domain := cfg.Domain
+			if domain == "" {
+				domain = "<your-domain>"
 			}
+			printDKIM(cfg.DKIMSelector, domain, rec)
 		}
 	case "healthcheck":
 		url := "http://127.0.0.1:8080/healthz"
@@ -205,10 +156,20 @@ func newLogger(cfg *config.Config) *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, opts))
 }
 
-func withStore(cfg *config.Config, fn func(*store.Store) error) error {
+func openStore(cfg *config.Config) (*store.Store, error) {
 	st, err := store.Open(cfg.DBPath, cfg.Domain)
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	st.DKIMSelector = cfg.DKIMSelector
+	st.Limits = store.Limits{MaxDomains: cfg.OrgMaxDomains, MaxUsers: cfg.OrgMaxUsers, QuotaBytes: cfg.DefaultQuotaBytes}
+	return st, nil
+}
+
+func withStore(cfg *config.Config, fn func(*store.Store) error) error {
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
 	}
 	defer st.Close()
 	return fn(st)
@@ -230,11 +191,6 @@ func addrAndPassword(args []string) (string, string, error) {
 	return args[0], pw, nil
 }
 
-func printDKIM(cfg *config.Config, rec string) {
-	fmt.Printf("Publish this TXT record:\n\n  %s._domainkey.%s  IN TXT  \"%s\"\n\n", cfg.DKIMSelector, cfg.Domain, rec)
-	fmt.Println("Long values must be split into 255-character strings by most DNS providers' UIs automatically.")
-}
-
 type ports struct {
 	bind, smtp, submission, submissions, imap, imaps, web string
 }
@@ -253,10 +209,8 @@ func cmdStart(cfg *config.Config, log *slog.Logger, args []string) error {
 		return err
 	}
 
-	log.Info("starting smail", "version", version, "domain", cfg.Domain, "hostname", cfg.Hostname)
-	if cfg.Domain == "localhost" {
-		log.Warn("MAIL_DOMAIN is not set; serving the 'localhost' domain only")
-	}
+	log.Info("starting smail", "version", version, "primary_domain", cfg.Domain, "hostname", cfg.Hostname,
+		"signup", cfg.SignupEnabled)
 
 	tlsCfg, err := cfg.TLSConfig()
 	if err != nil {
@@ -266,11 +220,14 @@ func cmdStart(cfg *config.Config, log *slog.Logger, args []string) error {
 		log.Warn("TLS_CERT_FILE/TLS_KEY_FILE not set: running WITHOUT encryption, passwords are sent in clear text. Do not use in production.")
 	}
 
-	st, err := store.Open(cfg.DBPath, cfg.Domain)
+	st, err := openStore(cfg)
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		return err
 	}
 	defer st.Close()
+	if doms, err := st.ListAllDomains(); err == nil && len(doms) == 0 && !cfg.SignupEnabled {
+		log.Warn("no mail domains: set MAIL_DOMAIN, add one with 'smail domain-add', or enable SIGNUP_ENABLED")
+	}
 
 	agent, err := mta.New(cfg, st, log.With("component", "mta"))
 	if err != nil {
@@ -352,6 +309,13 @@ func cmdStart(cfg *config.Config, log *slog.Logger, args []string) error {
 			case <-t.C:
 				if err := st.PurgeExpiredSessions(); err != nil {
 					log.Warn("session purge failed", "err", err)
+				}
+				if cfg.DomainVerification {
+					if n, err := st.PurgeUnverifiedDomains(cfg.UnverifiedDomainTTL); err != nil {
+						log.Warn("unverified domain purge failed", "err", err)
+					} else if n > 0 {
+						log.Info("removed unverified domains", "count", n, "older_than", cfg.UnverifiedDomainTTL)
+					}
 				}
 			}
 		}

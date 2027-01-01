@@ -30,6 +30,13 @@ func (l *FailureLimiter) Blocked(key string) bool {
 	return len(l.prune(key, time.Now())) >= l.max
 }
 
+// Count returns the number of events recorded for key inside the window.
+func (l *FailureLimiter) Count(key string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.prune(key, time.Now()))
+}
+
 // Fail records a failure for key.
 func (l *FailureLimiter) Fail(key string) {
 	l.mu.Lock()

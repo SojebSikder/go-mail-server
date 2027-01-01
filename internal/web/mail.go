@@ -26,11 +26,23 @@ var folderLabels = map[string]string{"INBOX": "Inbox", "Sent": "Sent", "Drafts":
 
 // flash messages are looked up by code so arbitrary text is never reflected.
 var flashes = map[string]string{
-	"sent":     "Message sent.",
-	"deleted":  "Message moved to Trash.",
-	"purged":   "Message deleted permanently.",
-	"moved":    "Message moved.",
-	"password": "Password changed.",
+	"sent":           "Message sent.",
+	"deleted":        "Message moved to Trash.",
+	"purged":         "Message deleted permanently.",
+	"moved":          "Message moved.",
+	"password":       "Password changed.",
+	"welcome":        "Your organization is ready. Publish the DNS records below, then verify the domain.",
+	"domain-added":   "Domain added. Publish the DNS records below, then verify it.",
+	"verified":       "Domain verified. It can now send and receive mail.",
+	"domain-deleted": "Domain deleted.",
+	"catchall":       "Catch-all address updated.",
+	"alias-added":    "Alias created.",
+	"alias-deleted":  "Alias deleted.",
+	"user-added":     "Account created.",
+	"user-deleted":   "Account deleted.",
+	"user-password":  "Password reset. The account's sessions were signed out.",
+	"user-admin":     "Admin rights updated.",
+	"user-quota":     "Quota updated.",
 }
 
 func (s *Server) baseData(r *http.Request, active string) (map[string]any, error) {
@@ -51,12 +63,17 @@ func (s *Server) baseData(r *http.Request, active string) (map[string]any, error
 		}
 		folders = append(folders, fv)
 	}
-	return map[string]any{
+	data := map[string]any{
 		"User":    u.Address,
+		"IsAdmin": u.IsAdmin,
 		"Folders": folders,
 		"Folder":  active,
 		"Flash":   flashes[r.URL.Query().Get("msg")],
-	}, nil
+	}
+	if d, _, err := s.store.UserDomain(u); err == nil && !d.Verified() {
+		data["Unverified"] = d
+	}
+	return data, nil
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
@@ -281,7 +298,7 @@ func (s *Server) handleFlag(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
-	data, err := s.baseData(r, "")
+	data, err := s.settingsData(r)
 	if err != nil {
 		s.serverError(w, err)
 		return
@@ -289,11 +306,22 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "settings.html", data)
 }
 
+func (s *Server) settingsData(r *http.Request) (map[string]any, error) {
+	data, err := s.baseData(r, "")
+	if err != nil {
+		return nil, err
+	}
+	u := currentUser(r)
+	data["Used"], _ = s.store.UsageBytes(u.ID)
+	data["Quota"] = s.store.QuotaFor(u)
+	return data, nil
+}
+
 func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)
 	u := currentUser(r)
 	fail := func(status int, msg string) {
-		data, err := s.baseData(r, "")
+		data, err := s.settingsData(r)
 		if err != nil {
 			s.serverError(w, err)
 			return
@@ -327,6 +355,14 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/settings?msg=password", http.StatusSeeOther)
 }
 
+// percent returns used/total as an integer percentage (0 when unlimited).
+func percent(used, total int64) int {
+	if total <= 0 {
+		return 0
+	}
+	return int(min(used*100/total, 100))
+}
+
 func humanSize(n any) string {
 	var v float64
 	switch x := n.(type) {
@@ -338,6 +374,8 @@ func humanSize(n any) string {
 		v = float64(x)
 	}
 	switch {
+	case v >= 1<<30:
+		return fmt.Sprintf("%.1f GB", v/(1<<30))
 	case v >= 1<<20:
 		return fmt.Sprintf("%.1f MB", v/(1<<20))
 	case v >= 1<<10:

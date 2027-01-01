@@ -1,0 +1,78 @@
+{{template "top" .}}
+{{template "adminnav" .}}
+<div class="toolbar"><a href="/admin/domains" class="btn btn-link">← Domains</a></div>
+<h1 class="page-title">{{.D.Name}}
+    {{if .D.Verified}}<span class="pill pill-ok">Verified</span>{{else}}<span class="pill pill-warn">Pending verification</span>{{end}}</h1>
+
+<div class="card form-card">
+    <h2 class="section-title">DNS records</h2>
+    <p class="muted settings-note">Publish these records at your DNS provider.
+        {{if not .D.Verified}}The ownership record proves the domain is yours; you can remove it after verification.{{end}}</p>
+    <div class="table-scroll">
+    <table class="data-table dns-table">
+        <tr><th>Purpose</th><th>Type</th><th>Name</th><th>Value</th>{{if .Checked}}<th>Status</th>{{end}}</tr>
+        {{range .Records}}
+        <tr>
+            <td>{{.Purpose}}{{if not .Required}} <span class="muted">(recommended)</span>{{end}}</td>
+            <td>{{.Type}}</td>
+            <td><code>{{.Name}}</code></td>
+            <td><code class="wrap">{{if eq .Type "MX"}}{{.Priority}} {{end}}{{.Value}}</code></td>
+            {{if $.Checked}}<td>
+                {{if eq .Status "ok"}}<span class="pill pill-ok">OK</span>
+                {{else if eq .Status "missing"}}<span class="pill pill-bad">Missing</span>
+                {{else if eq .Status "wrong"}}<span class="pill pill-bad">Different</span>{{with .Found}}<div class="muted">Found: <code class="wrap">{{.}}</code></div>{{end}}
+                {{else}}<span class="pill pill-warn">Lookup failed</span>{{end}}
+            </td>{{end}}
+        </tr>
+        {{end}}
+    </table>
+    </div>
+    <div class="actions settings-note">
+        {{if not .D.Verified}}<form method="POST" action="/admin/domains/{{.D.ID}}/verify"><button type="submit" class="btn btn-primary">Verify domain</button></form>{{end}}
+        <a class="btn btn-secondary" href="/admin/domains/{{.D.ID}}?check=1">Check DNS records</a>
+    </div>
+</div>
+
+<div class="card form-card">
+    <h2 class="section-title">Aliases</h2>
+    <p class="muted settings-note">Extra addresses whose mail goes to an existing account.</p>
+    <table class="data-table">
+        {{range .Aliases}}
+        <tr><td>{{.Source}}</td><td>→ {{.Target}}</td>
+            <td class="row-actions"><form method="POST" action="/admin/domains/{{$.D.ID}}/aliases/{{.ID}}/delete"><button type="submit" class="btn btn-link">Remove</button></form></td></tr>
+        {{else}}
+        <tr><td class="muted">No aliases yet.</td></tr>
+        {{end}}
+    </table>
+    {{if .Accounts}}
+    <form method="POST" action="/admin/domains/{{.D.ID}}/aliases" class="inline-form settings-note">
+        <span class="input-suffix"><input type="text" name="local" class="form-control" placeholder="sales" aria-label="Alias" required><span>@{{.D.Name}} →</span></span>
+        <select name="target" class="form-control" aria-label="Deliver to">{{range .Accounts}}<option value="{{.Address}}">{{.Address}}</option>{{end}}</select>
+        <button type="submit" class="btn btn-primary">Add alias</button>
+    </form>
+    {{end}}
+</div>
+
+<div class="card form-card">
+    <h2 class="section-title">Catch-all</h2>
+    <p class="muted settings-note">Deliver mail for unknown addresses at {{.D.Name}} to an account instead of rejecting it. Catch-all addresses attract a lot of spam.</p>
+    <form method="POST" action="/admin/domains/{{.D.ID}}/catchall" class="inline-form">
+        <select name="target" class="form-control" aria-label="Catch-all account">
+            <option value="">Off: reject unknown addresses</option>
+            {{range .Accounts}}<option value="{{.Address}}"{{if eq .Address $.D.CatchAll}} selected{{end}}>{{.Address}}</option>{{end}}
+        </select>
+        <button type="submit" class="btn btn-primary">Save</button>
+    </form>
+</div>
+
+{{if not .Self}}
+<div class="card form-card danger-zone">
+    <h2 class="section-title">Delete domain</h2>
+    <p class="muted settings-note">Deletes every account on {{.D.Name}} together with all its mail, and the domain's aliases. This cannot be undone.</p>
+    <form method="POST" action="/admin/domains/{{.D.ID}}/delete" class="inline-form">
+        <input type="text" name="confirm" class="form-control" placeholder="Type {{.D.Name}} to confirm" aria-label="Confirm domain name" autocomplete="off" required>
+        <button type="submit" class="btn btn-danger">Delete domain</button>
+    </form>
+</div>
+{{end}}
+{{template "bottom" .}}

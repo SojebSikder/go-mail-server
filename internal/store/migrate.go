@@ -1,6 +1,8 @@
 package store
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -24,6 +26,9 @@ func (s *Store) migrate() error {
 
 	// v0.1 stored bare usernames in users.username; rename to address.
 	if m.HasTable("users") && m.HasColumn("users", "username") && !m.HasColumn("users", "address") {
+		if s.Domain == "" {
+			return errors.New("MAIL_DOMAIN must be set to migrate the legacy users table")
+		}
 		slog.Info("migrating legacy users table")
 		if err := s.DB.Exec(`ALTER TABLE users RENAME COLUMN username TO address`).Error; err != nil {
 			return err
@@ -36,7 +41,15 @@ func (s *Store) migrate() error {
 		}
 	}
 
-	if err := s.DB.AutoMigrate(&User{}, &Mailbox{}, &Message{}, &WebSession{}, &QueuedMessage{}); err != nil {
+	if err := s.DB.AutoMigrate(&Organization{}, &Domain{}, &Alias{}, &User{}, &Mailbox{}, &Message{}, &WebSession{}, &QueuedMessage{}); err != nil {
+		return err
+	}
+	if s.Domain != "" {
+		if _, err := s.ensurePrimaryDomain(s.Domain); err != nil {
+			return fmt.Errorf("provision %s: %w", s.Domain, err)
+		}
+	}
+	if err := s.attachUsersToDomains(); err != nil {
 		return err
 	}
 
@@ -54,6 +67,32 @@ func (s *Store) migrate() error {
 		if err := s.migrateLegacyEmails(users); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// attachUsersToDomains links accounts created before multi-tenancy to their
+// domain, provisioning each domain (verified, in its own organization).
+func (s *Store) attachUsersToDomains() error {
+	var orphans []User
+	if err := s.DB.Where("domain_id = 0 OR domain_id IS NULL").Find(&orphans).Error; err != nil {
+		return err
+	}
+	for _, u := range orphans {
+		name := DomainOf(u.Address)
+		if name == "" {
+			continue
+		}
+		d, err := s.ensurePrimaryDomain(name)
+		if err != nil {
+			return fmt.Errorf("provision %s: %w", name, err)
+		}
+		if err := s.DB.Model(&User{}).Where("id = ?", u.ID).Update("domain_id", d.ID).Error; err != nil {
+			return err
+		}
+	}
+	if len(orphans) > 0 {
+		slog.Info("attached existing accounts to their domains; grant admin rights with 'smail admin <address>'", "accounts", len(orphans))
 	}
 	return nil
 }

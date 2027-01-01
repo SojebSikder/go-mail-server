@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -210,5 +211,69 @@ func TestDKIMSignVerify(t *testing.T) {
 	}
 	if _, err := GenerateDKIMKey(keyPath); err == nil {
 		t.Fatal("keygen must not overwrite an existing key")
+	}
+}
+
+// Each hosted domain signs with its own key, generated on first use.
+func TestPerDomainDKIM(t *testing.T) {
+	a, st, _ := newTestAgent(t)
+	mx := &fakeMX{}
+	a.RemotePort = startFakeMX(t, mx)
+	org, _ := st.CreateOrganization("Acme")
+	st.AddDomain(org.ID, "acme.test", true)
+	carol, err := st.CreateUser("carol@acme.test", "longenough1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := strings.Replace(outMsg, "alice@example.com", "carol@acme.test", 1)
+	if err := a.Submit(carol, []string{"bob@remote.test"}, []byte(msg)); err != nil {
+		t.Fatal(err)
+	}
+	a.RunOnce(context.Background())
+	if len(mx.received) != 1 {
+		t.Fatalf("remote received %d", len(mx.received))
+	}
+
+	signer, err := a.SignerFor("acme.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := signer.PublicRecord()
+	d, _ := st.GetDomain("acme.test")
+	if d.DKIMKey == "" || d.DKIMSelector != "smail" {
+		t.Fatalf("key not stored: selector %q", d.DKIMSelector)
+	}
+	vs, err := dkim.VerifyWithOptions(bytes.NewReader(mx.received[0].data), &dkim.VerifyOptions{
+		LookupTXT: func(name string) ([]string, error) {
+			if name != "smail._domainkey.acme.test" {
+				t.Errorf("lookup %s", name)
+			}
+			return []string{rec}, nil
+		},
+	})
+	if err != nil || len(vs) != 1 || vs[0].Err != nil || vs[0].Domain != "acme.test" {
+		t.Fatalf("verify: %v %+v", err, vs)
+	}
+
+	// the key is reused, not regenerated
+	if again, _ := a.SignerFor("acme.test"); again != signer {
+		t.Fatal("signer not cached")
+	}
+}
+
+func TestSendLimit(t *testing.T) {
+	a, _, u := newTestAgent(t)
+	a.cfg.SendLimitPerHour = 2
+	a.RemotePort = startFakeMX(t, &fakeMX{})
+	if err := a.Submit(u, []string{"a@remote.test", "b@remote.test"}, []byte(outMsg)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Submit(u, []string{"c@remote.test"}, []byte(outMsg)); !errors.Is(err, ErrSendLimit) {
+		t.Fatalf("third external recipient: %v", err)
+	}
+	// local recipients don't count
+	if err := a.Submit(u, []string{"alice@example.com"}, []byte(outMsg)); err != nil {
+		t.Fatal(err)
 	}
 }
