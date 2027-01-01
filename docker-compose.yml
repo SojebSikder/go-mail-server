@@ -1,7 +1,6 @@
 services:
   smail:
-    # image: ghcr.io/sojebsikder/smail:latest
-    image: smail:latest
+    image: ghcr.io/sojebsikder/smail:latest
     container_name: smail
     ports:
       - "8080:8080"
