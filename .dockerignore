@@ -1,0 +1,9 @@
+.git
+.github
+build/
+*.db
+*.db-shm
+*.db-wal
+docker-compose.yml
+Dockerfile
+.dockerignore

@@ -9,3 +9,12 @@ func GetAllowedSenderDomain() string {
 	}
 	return domain
 }
+
+// GetDBPath returns the SQLite database file path (DB_PATH), defaulting to
+// emails.db in the working directory.
+func GetDBPath() string {
+	if p := os.Getenv("DB_PATH"); p != "" {
+		return p
+	}
+	return "emails.db"
+}

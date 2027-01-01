@@ -4,9 +4,10 @@ import (
 	"errors"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"golang.org/x/crypto/bcrypt"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"sojebsikder/go-smtp-server/internal/config"
 )
 
 type User struct {
@@ -28,7 +29,7 @@ var DB *gorm.DB
 
 func InitDB() error {
 	var err error
-	DB, err = gorm.Open(sqlite.Open("emails.db"), &gorm.Config{})
+	DB, err = gorm.Open(sqlite.Open(config.GetDBPath()), &gorm.Config{})
 	if err != nil {
 		return err
 	}

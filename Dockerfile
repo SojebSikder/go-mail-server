@@ -1,23 +1,31 @@
 # -------- Builder Stage --------
-FROM golang:1.25-bookworm AS builder
+# keep in sync with the toolchain line of go.mod and the workflow's go-version
+FROM golang:1.27.5-alpine AS builder
 
 WORKDIR /app
-
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 
 COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o myapp main.go
+# pure-Go SQLite driver (glebarez/sqlite), so no cgo is needed
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w" -o myapp .
+
+# data directory for the SQLite database, owned by the distroless nonroot user
+RUN mkdir -p /mail_data && chown 65532:65532 /mail_data
 
 # -------- Final Stage --------
-FROM gcr.io/distroless/base-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot
 
 WORKDIR /app
 
 COPY --from=builder /app/myapp .
+COPY --from=builder --chown=65532:65532 /mail_data /mail_data
+
+ENV DB_PATH=/mail_data/emails.db
+VOLUME ["/mail_data"]
 
 EXPOSE 8080 25 143 587
 
